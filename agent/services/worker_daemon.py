@@ -11,6 +11,7 @@ from langgraph.errors import GraphInterrupt
 from config.settings import settings
 from db.checkpointer import checkpointer_manager
 from graph.graph import create_pipeline
+from helpers.extractor_helper import compute_confidence_scores
 from services.s3_service import s3_service
 from services.db_service import db_service
 from services.event_publisher import EventPublisher, event_publisher
@@ -305,25 +306,60 @@ class TradeDocWorkerDaemon:
                     existing_extracted = raw_ex
 
                 # Deep-merge: human_edits keys overwrite existing per-doc data
+                # Any field supplied by human operator is assigned 100% confidence (1.0)
                 merged_extracted = {**existing_extracted}
                 if human_edits:
                     for doc_key, doc_val in human_edits.items():
                         if isinstance(doc_val, dict) and isinstance(merged_extracted.get(doc_key), dict):
-                            merged_extracted[doc_key] = {**merged_extracted[doc_key], **doc_val}
+                            for f_key, f_val in doc_val.items():
+                                if isinstance(f_val, dict):
+                                    f_val_copy = dict(f_val)
+                                    f_val_copy["confidence"] = 1.0
+                                    f_val_copy["source_snippet"] = "Human Auditor Override"
+                                    merged_extracted[doc_key][f_key] = f_val_copy
+                                else:
+                                    merged_extracted[doc_key][f_key] = {
+                                        "value": f_val,
+                                        "confidence": 1.0,
+                                        "source_snippet": "Human Auditor Override"
+                                    }
+                        elif isinstance(doc_val, dict):
+                            merged_extracted[doc_key] = {}
+                            for f_key, f_val in doc_val.items():
+                                if isinstance(f_val, dict):
+                                    f_val_copy = dict(f_val)
+                                    f_val_copy["confidence"] = 1.0
+                                    f_val_copy["source_snippet"] = "Human Auditor Override"
+                                    merged_extracted[doc_key][f_key] = f_val_copy
+                                else:
+                                    merged_extracted[doc_key][f_key] = {
+                                        "value": f_val,
+                                        "confidence": 1.0,
+                                        "source_snippet": "Human Auditor Override"
+                                    }
                         else:
-                            merged_extracted[doc_key] = doc_val
+                            merged_extracted[doc_key] = {
+                                "value": doc_val,
+                                "confidence": 1.0,
+                                "source_snippet": "Human Auditor Override"
+                            }
+
+                # Recalculate confidence scores with human overrides at 100%
+                new_avg_conf, new_low_fields = compute_confidence_scores(merged_extracted)
 
                 await self.publisher.publish(
                     shipment_id=shipment_id,
                     step="human_resumed",
                     status="processing",
-                    message=f"Human edits received (attempt {human_review_count}/{max_human_reviews}). Re-running validation...",
+                    message=f"Human edits received (attempt {human_review_count}/{max_human_reviews}). Re-running validation with 100% confidence overrides...",
                     run_id=run_id,
                     data={
                         "edited_fields": list(human_edits.keys()),
                         "human_review_count": human_review_count,
                         "max_human_reviews": max_human_reviews,
-                        "force_escalate": force_escalate
+                        "force_escalate": force_escalate,
+                        "avg_confidence": new_avg_conf,
+                        "low_confidence_fields": new_low_fields
                     }
                 )
 
@@ -337,6 +373,8 @@ class TradeDocWorkerDaemon:
                     "files": files,
                     "file_bytes_map": {},          # no re-download; extractor is skipped
                     "extracted_data": merged_extracted,
+                    "avg_confidence": new_avg_conf,
+                    "low_confidence_fields": new_low_fields,
                     "skip_extraction": True,       # bypass extractor node
                     "human_review_count": human_review_count,
                     "max_human_reviews": max_human_reviews,
@@ -345,7 +383,7 @@ class TradeDocWorkerDaemon:
                     "source": event.get("source", "manual_upload"),
                     "logs": [
                         f"Worker: HUMAN_EDIT_REPROCESS attempt {human_review_count}/{max_human_reviews} "
-                        f"for shipment {shipment_id}."
+                        f"for shipment {shipment_id} (Overrides at 100% confidence, avg conf: {new_avg_conf:.2f})."
                     ]
                 }
 

@@ -21,13 +21,15 @@ async def validator_agent(state: PipelineState) -> PipelineState:
     if human_edits:
         logs.append(f"Validator Agent: Merging human-corrected fields: {list(human_edits.keys())}.")
         for doc_name, doc_dict in extracted_data.items():
-            for field, override_val in human_edits.items():
-                if field in doc_dict:
-                    doc_dict[field] = {
-                        "value": override_val,
-                        "confidence": 1.0,
-                        "source_snippet": "Human Auditor Override"
-                    }
+            if isinstance(doc_dict, dict):
+                for field, override_val in human_edits.items():
+                    if field in doc_dict:
+                        new_val = override_val if not isinstance(override_val, dict) else override_val.get("value")
+                        doc_dict[field] = {
+                            "value": new_val,
+                            "confidence": 1.0,
+                            "source_snippet": "Human Auditor Override"
+                        }
 
     filenames = state.get("filenames", [])
     if not filenames:
@@ -56,7 +58,8 @@ async def validator_agent(state: PipelineState) -> PipelineState:
 
                 result, expected, found, reason = validate_field(field, rule, value)
 
-                if confidence < 0.70 and result != "skipped":
+                is_human_override = field_data.get("source_snippet") == "Human Auditor Override" or confidence >= 0.99
+                if confidence < 0.70 and result != "skipped" and not is_human_override:
                     result = "uncertain"
                     reason = f"Extraction confidence too low to trust ({confidence:.2f}). " + (reason or "")
 
@@ -80,7 +83,8 @@ async def validator_agent(state: PipelineState) -> PipelineState:
 
             result, expected, found, reason = validate_field(field, rule, value)
 
-            if confidence < 0.70 and result != "skipped":
+            is_human_override = field_data.get("source_snippet") == "Human Auditor Override" or confidence >= 0.99
+            if confidence < 0.70 and result != "skipped" and not is_human_override:
                 result = "uncertain"
                 reason = f"Extraction confidence too low to trust ({confidence:.2f}). " + (reason or "")
 
