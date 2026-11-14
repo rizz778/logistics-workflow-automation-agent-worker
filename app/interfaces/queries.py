@@ -207,7 +207,8 @@ SELECT r.*
 FROM pipeline_runs r
 JOIN shipment_files f ON (f.run_id = r.id OR f.shipment_id = r.shipment_id)
 WHERE f.file_hash = ANY(%s::text[])
-  AND r.status IN ('approved', 'completed', 'amended', 'pending_review', 'pending_approval')
+  AND r.status IN ('approved', 'completed', 'amended')
+  AND r.decision IN ('auto_approve', 'amendment_request')
   AND r.extracted_data IS NOT NULL
   AND r.extracted_data::text NOT IN ('{}', 'null', '""')
 GROUP BY r.id

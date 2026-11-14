@@ -221,12 +221,15 @@ async def stream_run_events(
             yield f"event: message\ndata: {json.dumps(final_payload)}\n\n"
             return
 
-        # B. If run is currently paused on human review, emit the paused snapshot
-        if run and run.get("status") in ("pending_review", "flag_review", "amendment_required", "human_correction"):
+        # B. If run is currently paused on human review, emit the paused snapshot.
+        # NOTE: We only emit this for page-reload reconnects. If the client just
+        # triggered a Save Edits re-process the worker will push live events shortly.
+        # We skip the snapshot so the FE SSE handler doesn't close the stream prematurely.
+        if run and run.get("status") in ("flag_review", "amendment_required", "human_correction"):
             paused_payload = {
                 "shipment_id": shipment_id,
                 "run_id": run.get("id"),
-                "step": "human_approval" if run.get("status") != "human_correction" else "human_correction",
+                "step": "human_correction" if run.get("status") == "human_correction" else "human_approval",
                 "status": "paused",
                 "decision": run.get("decision", "pending"),
                 "message": f"Run paused awaiting human auditor review (status: '{run.get('status')}').",
