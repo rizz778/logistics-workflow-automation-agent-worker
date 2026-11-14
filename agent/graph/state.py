@@ -37,6 +37,12 @@ class PipelineState(TypedDict, total=False):
     human_approval_required: bool                     # True if decision != auto_approve
     human_approval_data: Optional[Dict[str, Any]]     # Auditor sign-off metadata (approved/rejected/modified)
 
+    # 7b. Human Validation Loop (3-attempt cap)
+    human_review_count: int                           # Number of human review attempts completed so far (0-indexed)
+    max_human_reviews: int                            # Maximum allowed human review attempts (default 3)
+    force_escalate: bool                              # True when review cap is exhausted — skip interrupt, auto-escalate
+    skip_extraction: bool                             # True when re-running after human edit — bypass extractor entirely
+
     # 8. Execution Status, Logs & Ingestion Metadata
     status: str                                       # 'extracting' | 'pending_correction' | 'validating' | 'pending_approval' | 'approved' | 'amended'
     logs: List[str]                                   # Execution trace logs accumulated across nodes

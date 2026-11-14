@@ -46,18 +46,53 @@ def human_correction_node(state: PipelineState) -> PipelineState:
 
 def human_approval_node(state: PipelineState) -> PipelineState:
     """Human-in-the-Loop Node for compliance review and amendment sign-off.
-    Decoupled from the router agent: triggered only for non-auto-approved runs.
-    Interrupts execution until an auditor approves, modifies, or signs off.
+
+    Implements a 3-attempt cap:
+    - On each interrupt, the operator edits fields → worker re-runs validate → route.
+    - If the run reaches here again after max_human_reviews attempts, auto-escalate
+      without interrupting: cross-doc discrepancy → amendment_request finalized,
+      rule mismatch → flag_review finalized. No further human loops.
     """
     logs = list(state.get("logs", []))
     shipment_id = state.get("shipment_id", "unknown_shipment")
     decision = state.get("decision", "flag_review")
     reason = state.get("decision_reason", "")
     draft = state.get("amendment_draft")
+    review_count = state.get("human_review_count", 0)
+    max_reviews = state.get("max_human_reviews", 3)
+    force_escalate = state.get("force_escalate", False)
 
+    # --- Auto-escalate path: cap exhausted, no more interrupts ---
+    if force_escalate or review_count >= max_reviews:
+        cross_doc = state.get("cross_doc_results", {})
+        has_cross_doc_discrepancy = bool(
+            cross_doc.get("discrepancies") or not cross_doc.get("is_consistent", True)
+        )
+        final_decision = "amendment_request" if has_cross_doc_discrepancy else "flag_review"
+        final_status = "amended" if has_cross_doc_discrepancy else "pending_review"
+
+        logs.append(
+            f"Human Approval Node: Max reviews ({max_reviews}) exhausted after {review_count} attempt(s). "
+            f"Auto-escalating to '{final_decision}' — no further human interrupts."
+        )
+
+        return {
+            **state,
+            "decision": final_decision,
+            "decision_reason": (
+                f"Auto-escalated after {review_count} failed human review attempt(s). "
+                f"Original reason: {reason}"
+            ),
+            "human_approval_required": False,
+            "force_escalate": True,
+            "status": final_status,
+            "logs": logs
+        }
+
+    # --- Normal interrupt path ---
     logs.append(
-        f"Human Approval Node: Pipeline decision is '{decision}'. "
-        "Interrupting workflow for auditor sign-off..."
+        f"Human Approval Node: Review attempt {review_count + 1}/{max_reviews}. "
+        f"Decision is '{decision}'. Interrupting workflow for auditor sign-off..."
     )
 
     # Suspend execution and persist state checkpoint
@@ -67,7 +102,12 @@ def human_approval_node(state: PipelineState) -> PipelineState:
         "decision": decision,
         "decision_reason": reason,
         "amendment_draft": draft,
-        "message": f"Review required. Current lane: '{decision}'."
+        "human_review_count": review_count,
+        "max_human_reviews": max_reviews,
+        "message": (
+            f"Review required (attempt {review_count + 1}/{max_reviews}). "
+            f"Current lane: '{decision}'. Edit fields to trigger re-validation."
+        )
     })
 
     # Resumed by auditor with approval sign-off payload
@@ -104,4 +144,3 @@ def complete_run_node(state: PipelineState) -> PipelineState:
         "status": final_status,
         "logs": logs
     }
-

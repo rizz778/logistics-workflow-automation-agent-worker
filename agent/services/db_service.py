@@ -44,7 +44,8 @@ class WorkerDatabaseService:
         decision_reason: str,
         amendment_draft: Optional[str],
         status: str,
-        cross_doc_results: Optional[Dict[str, Any]] = None
+        cross_doc_results: Optional[Dict[str, Any]] = None,
+        human_review_count: Optional[int] = None
     ) -> bool:
         """Atomically saves final LangGraph execution artifacts to PostgreSQL."""
         if not self._is_db_ready():
@@ -64,6 +65,7 @@ class WorkerDatabaseService:
                             decision_reason,
                             amendment_draft,
                             status,
+                            human_review_count,
                             shipment_id
                         )
                     )

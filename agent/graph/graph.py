@@ -12,10 +12,13 @@ from agents.human_nodes import (
 
 def route_after_extract(state: PipelineState) -> str:
     """Evaluates extraction results:
+    - If skip_extraction flag set (human edit re-run) -> skip straight to 'validate'.
     - If retries exhausted and confidence is low -> routes to 'human_correction'.
     - If confidence is low and retries remain -> routes back to 'extract' for auto-retry.
     - If confidence is acceptable -> proceeds to deterministic 'validate'.
     """
+    if state.get("skip_extraction"):
+        return "validate"
     if state.get("human_correction_required"):
         return "human_correction"
     if state.get("status") == "extracting":

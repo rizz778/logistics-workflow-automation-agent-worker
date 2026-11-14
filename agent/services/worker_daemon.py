@@ -236,6 +236,19 @@ class TradeDocWorkerDaemon:
                     next_nodes = state_snapshot.next if state_snapshot else ()
                     values = state_snapshot.values if state_snapshot else {}
 
+                    pause_status = "pending_correction" if "human_correction" in next_nodes else "pending_review"
+                    if values:
+                        await db_service.update_run_outcomes(
+                            shipment_id=shipment_id,
+                            extracted_data=values.get("extracted_data", {}),
+                            validation_results=values.get("validation_results", {}),
+                            decision=values.get("decision", "flag_review"),
+                            decision_reason=values.get("decision_reason", ""),
+                            amendment_draft=values.get("amendment_draft"),
+                            status=pause_status,
+                            cross_doc_results=values.get("cross_doc_results")
+                        )
+
                     if "human_correction" in next_nodes:
                         await db_service.update_run_status(shipment_id, "pending_correction")
                         await self.publisher.publish(
@@ -266,61 +279,151 @@ class TradeDocWorkerDaemon:
                             }
                         )
 
-            # Case B: Human Operator Resumes from Checkpoint
+            # Case B: Human Operator Re-runs Validation with Edited Data
             elif event_type == "HUMAN_EDIT_REPROCESS":
-                logger.info("Resuming shipment '%s' from checkpoint with human edits...", shipment_id)
+                # Pull edited_data from the event (gateway passes it directly)
+                human_edits = event.get("edited_data") or {}
+                human_review_count = int(event.get("human_review_count", 0)) + 1
+                max_human_reviews = int(event.get("max_human_reviews", 3))
+                force_escalate = human_review_count >= max_human_reviews
 
+                logger.info(
+                    "Human edit re-run for shipment '%s' (attempt %d/%d). force_escalate=%s",
+                    shipment_id, human_review_count, max_human_reviews, force_escalate
+                )
+
+                # Fetch existing extracted_data from DB and merge human edits on top
                 run_record = await db_service.get_run(shipment_id)
-                human_edits = (run_record.get("edited_data") if run_record else None) or event.get("edited_data") or {}
+                existing_extracted = {}
+                if run_record:
+                    raw_ex = run_record.get("extracted_data") or {}
+                    if isinstance(raw_ex, str):
+                        try:
+                            raw_ex = json.loads(raw_ex)
+                        except Exception:
+                            raw_ex = {}
+                    existing_extracted = raw_ex
+
+                # Deep-merge: human_edits keys overwrite existing per-doc data
+                merged_extracted = {**existing_extracted}
+                if human_edits:
+                    for doc_key, doc_val in human_edits.items():
+                        if isinstance(doc_val, dict) and isinstance(merged_extracted.get(doc_key), dict):
+                            merged_extracted[doc_key] = {**merged_extracted[doc_key], **doc_val}
+                        else:
+                            merged_extracted[doc_key] = doc_val
 
                 await self.publisher.publish(
                     shipment_id=shipment_id,
                     step="human_resumed",
                     status="processing",
-                    message="Human operator inputs received. Resuming compliance workflow from checkpoint...",
+                    message=f"Human edits received (attempt {human_review_count}/{max_human_reviews}). Re-running validation...",
                     run_id=run_id,
-                    data={"edited_fields": list(human_edits.keys())}
+                    data={
+                        "edited_fields": list(human_edits.keys()),
+                        "human_review_count": human_review_count,
+                        "max_human_reviews": max_human_reviews,
+                        "force_escalate": force_escalate
+                    }
                 )
 
-                try:
-                    final_state = await graph.ainvoke(Command(resume=human_edits), config=config)
+                # Use a unique thread_id per review attempt so we get a fresh checkpoint
+                review_config = {"configurable": {"thread_id": f"{shipment_id}_review_{human_review_count}"}}
 
-                    logger.info("Resumed workflow completed for shipment '%s'. New decision: '%s'",
-                                shipment_id, final_state.get("decision"))
+                rerun_state = {
+                    "shipment_id": shipment_id,
+                    "run_id": run_id,
+                    "filenames": [f.get("filename") for f in files if f.get("filename")],
+                    "files": files,
+                    "file_bytes_map": {},          # no re-download; extractor is skipped
+                    "extracted_data": merged_extracted,
+                    "skip_extraction": True,       # bypass extractor node
+                    "human_review_count": human_review_count,
+                    "max_human_reviews": max_human_reviews,
+                    "force_escalate": force_escalate,
+                    "extraction_retry_count": 3,   # treat as exhausted so extract branch never fires
+                    "source": event.get("source", "manual_upload"),
+                    "logs": [
+                        f"Worker: HUMAN_EDIT_REPROCESS attempt {human_review_count}/{max_human_reviews} "
+                        f"for shipment {shipment_id}."
+                    ]
+                }
+
+                try:
+                    final_state = await graph.ainvoke(rerun_state, config=review_config)
+
+                    logger.info(
+                        "Re-validation completed for shipment '%s'. Decision: '%s'",
+                        shipment_id, final_state.get("decision")
+                    )
 
                     await db_service.update_run_outcomes(
                         shipment_id=shipment_id,
                         extracted_data=final_state.get("extracted_data", {}),
                         validation_results=final_state.get("validation_results", {}),
-                        decision=final_state.get("decision", "auto_approve"),
+                        decision=final_state.get("decision", "flag_review"),
                         decision_reason=final_state.get("decision_reason", ""),
                         amendment_draft=final_state.get("amendment_draft"),
-                        status=final_state.get("status", "approved"),
-                        cross_doc_results=final_state.get("cross_doc_results")
+                        status=final_state.get("status", "pending_review"),
+                        cross_doc_results=final_state.get("cross_doc_results"),
+                        human_review_count=human_review_count
                     )
 
                     await self.publisher.publish(
                         shipment_id=shipment_id,
                         step="completed",
-                        status=final_state.get("status", "approved"),
-                        message=f"Resumed workflow completed. Decision: '{final_state.get('decision')}'.",
+                        status=final_state.get("status", "pending_review"),
+                        message=f"Re-validation completed. Decision: '{final_state.get('decision')}'.",
                         run_id=run_id,
                         data={
                             "decision": final_state.get("decision"),
-                            "decision_reason": final_state.get("decision_reason")
+                            "decision_reason": final_state.get("decision_reason"),
+                            "human_review_count": human_review_count,
+                            "max_human_reviews": max_human_reviews
                         }
                     )
 
                 except GraphInterrupt as gi:
-                    logger.info("Resumed workflow paused again on HitL node for '%s': %s",
-                                shipment_id, gi.args[0] if gi.args else "")
+                    # Validation still needs human review — count incremented above already
+                    interrupt_data = gi.args[0] if gi.args else {}
+                    logger.info(
+                        "Re-validation paused for HitL (attempt %d/%d) for '%s': %s",
+                        human_review_count, max_human_reviews, shipment_id, interrupt_data
+                    )
+
+                    # Persist the new state before sleeping
+                    state_snapshot = await graph.aget_state(review_config)
+                    values = state_snapshot.values if state_snapshot else {}
+                    if values:
+                        await db_service.update_run_outcomes(
+                            shipment_id=shipment_id,
+                            extracted_data=values.get("extracted_data", merged_extracted),
+                            validation_results=values.get("validation_results", {}),
+                            decision=values.get("decision", "flag_review"),
+                            decision_reason=values.get("decision_reason", ""),
+                            amendment_draft=values.get("amendment_draft"),
+                            status="pending_review",
+                            cross_doc_results=values.get("cross_doc_results"),
+                            human_review_count=human_review_count
+                        )
+
                     await db_service.update_run_status(shipment_id, "pending_review")
                     await self.publisher.publish(
                         shipment_id=shipment_id,
                         step="human_approval",
                         status="pending_review",
-                        message="Workflow paused again on HitL approval.",
-                        run_id=run_id
+                        message=(
+                            f"Re-validation flagged issues again (attempt {human_review_count}/{max_human_reviews}). "
+                            "Paused for auditor review."
+                        ),
+                        run_id=run_id,
+                        data={
+                            "decision": values.get("decision"),
+                            "decision_reason": values.get("decision_reason"),
+                            "human_review_count": human_review_count,
+                            "max_human_reviews": max_human_reviews,
+                            "reviews_remaining": max(0, max_human_reviews - human_review_count)
+                        }
                     )
 
         if self._redis:

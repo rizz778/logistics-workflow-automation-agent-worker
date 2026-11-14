@@ -8,7 +8,8 @@ SET extracted_data = %s::jsonb,
     decision = %s,
     decision_reason = %s,
     amendment_draft = %s,
-    status = %s
+    status = %s,
+    human_review_count = COALESCE(%s, human_review_count)
 WHERE shipment_id = %s;
 """
 
