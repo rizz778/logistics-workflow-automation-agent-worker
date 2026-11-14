@@ -28,9 +28,16 @@ def route_after_extract(state: PipelineState) -> str:
 def route_after_router(state: PipelineState) -> str:
     """Evaluates router decision:
     - If 'auto_approve' -> proceeds directly to 'complete_run'.
-    - If 'flag_review' or 'amendment_request' -> routes to separate 'human_approval' node.
+    - If attempts exhausted or status is 'amendment_required' -> proceeds directly to 'complete_run'.
+    - If 'flag_review' or 'amendment_request' and reviews remain -> routes to 'human_approval'.
     """
     if state.get("decision") == "auto_approve":
+        return "complete_run"
+    if (
+        state.get("status") == "amendment_required"
+        or state.get("force_escalate")
+        or state.get("human_review_count", 0) >= state.get("max_human_reviews", 3)
+    ):
         return "complete_run"
     return "human_approval"
 

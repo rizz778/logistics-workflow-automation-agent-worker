@@ -64,16 +64,12 @@ def human_approval_node(state: PipelineState) -> PipelineState:
 
     # --- Auto-escalate path: cap exhausted, no more interrupts ---
     if force_escalate or review_count >= max_reviews:
-        cross_doc = state.get("cross_doc_results", {})
-        has_cross_doc_discrepancy = bool(
-            cross_doc.get("discrepancies") or not cross_doc.get("is_consistent", True)
-        )
-        final_decision = "amendment_request" if has_cross_doc_discrepancy else "flag_review"
-        final_status = "amended" if has_cross_doc_discrepancy else "pending_review"
+        final_decision = "amendment_request"
+        final_status = "amendment_required"
 
         logs.append(
             f"Human Approval Node: Max reviews ({max_reviews}) exhausted after {review_count} attempt(s). "
-            f"Auto-escalating to '{final_decision}' — no further human interrupts."
+            f"Auto-escalating to '{final_decision}' (status: '{final_status}') — no further human interrupts."
         )
 
         return {

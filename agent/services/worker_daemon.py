@@ -357,14 +357,17 @@ class TradeDocWorkerDaemon:
                         shipment_id, final_state.get("decision")
                     )
 
+                    final_decision = final_state.get("decision", "auto_approve")
+                    final_status = final_state.get("status", "approved")
+
                     await db_service.update_run_outcomes(
                         shipment_id=shipment_id,
                         extracted_data=final_state.get("extracted_data", {}),
                         validation_results=final_state.get("validation_results", {}),
-                        decision=final_state.get("decision", "flag_review"),
+                        decision=final_decision,
                         decision_reason=final_state.get("decision_reason", ""),
                         amendment_draft=final_state.get("amendment_draft"),
-                        status=final_state.get("status", "pending_review"),
+                        status=final_status,
                         cross_doc_results=final_state.get("cross_doc_results"),
                         human_review_count=human_review_count
                     )
@@ -372,12 +375,13 @@ class TradeDocWorkerDaemon:
                     await self.publisher.publish(
                         shipment_id=shipment_id,
                         step="completed",
-                        status=final_state.get("status", "pending_review"),
-                        message=f"Re-validation completed. Decision: '{final_state.get('decision')}'.",
+                        status=final_status,
+                        message=f"Re-validation completed. Decision: '{final_decision}'. Status: '{final_status}'.",
                         run_id=run_id,
                         data={
-                            "decision": final_state.get("decision"),
+                            "decision": final_decision,
                             "decision_reason": final_state.get("decision_reason"),
+                            "status": final_status,
                             "human_review_count": human_review_count,
                             "max_human_reviews": max_human_reviews
                         }

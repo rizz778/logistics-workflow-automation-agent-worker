@@ -67,6 +67,58 @@ async def router_agent(state: PipelineState) -> PipelineState:
 
     rule_desc = "; ".join(rule_issues)
 
+    # 3b. Check if human review attempts are exhausted
+    review_count = state.get("human_review_count", 0)
+    max_reviews = state.get("max_human_reviews", 3)
+    is_exhausted = state.get("force_escalate", False) or (review_count >= max_reviews)
+
+    if is_exhausted:
+        decision = "amendment_request"
+        status = "amendment_required"
+        reasoning = (
+            f"Review attempts exhausted ({review_count}/{max_reviews}). "
+            f"Compliance issues unresolved: {discrepancy_desc or rule_desc or 'Validation rule violations'}. "
+            "Escalated to amendment request."
+        )
+        amendment_draft = (
+            f"Dear Shipper,\n\n"
+            f"After {review_count} review attempts, the following compliance issues remain unresolved: "
+            f"{discrepancy_desc or rule_desc or 'conflicting field values'}.\n"
+            f"Please issue an amended document packet.\n\n"
+            f"Thank you,\nTrade Compliance Team"
+        )
+
+        logs.append(
+            f"Router Agent: Human review attempts exhausted ({review_count}/{max_reviews}). "
+            f"Overriding decision to 'amendment_request' with status 'amendment_required'."
+        )
+
+        await event_publisher.publish(
+            shipment_id=shipment_id,
+            step="route_complete",
+            status="amendment_required",
+            message=f"Review attempts exhausted ({review_count}/{max_reviews}). Status set to 'amendment_required'.",
+            run_id=run_id,
+            data={
+                "decision": decision,
+                "decision_reason": reasoning,
+                "amendment_draft": amendment_draft,
+                "human_review_count": review_count,
+                "max_human_reviews": max_reviews
+            }
+        )
+
+        return {
+            **state,
+            "decision": decision,
+            "decision_reason": reasoning,
+            "amendment_draft": amendment_draft,
+            "human_approval_required": False,
+            "force_escalate": True,
+            "status": "amendment_required",
+            "logs": logs
+        }
+
     if decision == "amendment_request":
         reasoning = f"Cross-document discrepancy detected: {discrepancy_desc or 'Document values do not match across files.'}"
         amendment_draft = f"Dear Shipper,\n\nPlease issue an amended document packet correcting the following discrepancy: {discrepancy_desc or 'conflicting field values'}.\n\nThank you,\nTrade Compliance Team"

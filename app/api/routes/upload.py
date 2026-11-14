@@ -94,8 +94,8 @@ async def generate_presigned_urls(request: PresignedUrlsRequest):
         logger.info(f"Checking Redis cache for key: {cache_key}")
         cached_result = await cache_service.get_shipment_cache(cache_key)
 
-        # DB Fallback: If Redis missed, check PostgreSQL for previously completed runs
-        if not cached_result:
+        # DB Fallback: If Redis missed, optionally check PostgreSQL for previously completed runs
+        if not cached_result and settings.enable_db_cache_fallback:
             logger.info("Redis cache miss; querying PostgreSQL database for matching historical runs...")
             cached_result = await db_service.find_cached_outcome_by_hashes(file_hashes)
             if cached_result:
@@ -241,7 +241,7 @@ async def confirm_upload(request: ConfirmUploadRequest):
         if len(file_hashes) == len(files) and len(file_hashes) > 0:
             cache_key = hash_service.build_shipment_cache_key(file_hashes)
             cached_result = await cache_service.get_shipment_cache(cache_key)
-            if not cached_result:
+            if not cached_result and settings.enable_db_cache_fallback:
                 cached_result = await db_service.find_cached_outcome_by_hashes(file_hashes)
                 if cached_result:
                     await cache_service.set_shipment_cache(cache_key, cached_result)

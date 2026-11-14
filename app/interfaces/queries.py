@@ -109,14 +109,14 @@ RETURNING status, uploaded_files_count, total_files_expected;
 SELECT_INCOMING_RUNS_SQL = """
 SELECT * FROM pipeline_runs
 WHERE source = 'inbox' 
-  AND status NOT IN ('approved', 'amended', 'completed')
+  AND status NOT IN ('approved', 'amended', 'amendment_required', 'completed')
 ORDER BY id DESC;
 """
 
 SELECT_PROCESSED_RUNS_SQL = """
 SELECT * FROM pipeline_runs
 WHERE source = 'inbox' 
-  AND status IN ('approved', 'amended', 'completed')
+  AND status IN ('approved', 'amended', 'amendment_required', 'completed')
 ORDER BY id DESC;
 """
 

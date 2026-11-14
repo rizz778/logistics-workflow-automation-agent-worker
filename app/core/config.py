@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     redis_consumer_group: str = "trade_doc_worker_group"
     redis_consumer_name: str = "worker-1"
     cache_ttl_days: int = 7
+    enable_db_cache_fallback: bool = False
 
     # Object Storage (MinIO local or AWS S3)
     s3_endpoint_url: Optional[str] = None
