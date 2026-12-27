@@ -11,11 +11,10 @@ if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 from services.worker_daemon import TradeDocWorkerDaemon
+from utils.observability import setup_worker_logging, setup_worker_telemetry
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] [%(name)s] %(message)s"
-)
+setup_worker_logging()
+setup_worker_telemetry()
 logger = logging.getLogger("worker_entry")
 
 async def start_health_server(port: int = 8000) -> None:

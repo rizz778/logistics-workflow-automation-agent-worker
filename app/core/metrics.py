@@ -42,6 +42,30 @@ QUEUE_PUSH_DURATION = Histogram(
     "Time taken to push a job to the Redis queue in seconds"
 )
 
+# 4. NL Query Assistant & Guardrail Metrics
+NL_QUERY_REQUESTS_TOTAL = Counter(
+    "gateway_nl_query_requests_total",
+    "Total NL Query Assistant requests by outcome",
+    ["outcome"]  # 'success' | 'blocked' | 'error'
+)
+
+NL_QUERY_BLOCKED_TOTAL = Counter(
+    "gateway_nl_query_blocked_total",
+    "Total NL Query Assistant requests blocked by security guardrails",
+    ["reason"]  # 'prompt_injection' | 'forbidden_sql'
+)
+
+NL_QUERY_DURATION = Histogram(
+    "gateway_nl_query_duration_seconds",
+    "End-to-end NL Query Assistant latency in seconds"
+)
+
+NL_QUERY_TOKENS_TOTAL = Counter(
+    "gateway_nl_query_tokens_total",
+    "Total Gemini tokens consumed by NL Query Assistant",
+    ["model", "token_type"]  # 'input' | 'output'
+)
+
 def metrics_response() -> Response:
     """Returns Prometheus formatted metrics."""
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)

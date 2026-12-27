@@ -1,9 +1,16 @@
 import re
 import json
+import time
 import httpx
 from typing import Dict, Any, List, Optional
 from core.config import settings
 from core.logging import logger
+from core.metrics import (
+    NL_QUERY_BLOCKED_TOTAL,
+    NL_QUERY_DURATION,
+    NL_QUERY_REQUESTS_TOTAL,
+    NL_QUERY_TOKENS_TOTAL,
+)
 from db.pool import get_db_connection
 from prompts.nl_query_prompts import (
     POSTGRES_SCHEMA_PROMPT,
@@ -81,6 +88,14 @@ class NaturalLanguageQueryService:
                 raise RuntimeError(f"Gemini API returned status {resp.status_code}: {resp.text}")
             
             data = resp.json()
+            usage = data.get("usageMetadata") or {}
+            in_tokens = int(usage.get("promptTokenCount") or 0)
+            out_tokens = int(usage.get("candidatesTokenCount") or 0)
+            if in_tokens:
+                NL_QUERY_TOKENS_TOTAL.labels(model=settings.gemini_model, token_type="input").inc(in_tokens)
+            if out_tokens:
+                NL_QUERY_TOKENS_TOTAL.labels(model=settings.gemini_model, token_type="output").inc(out_tokens)
+
             candidates = data.get("candidates", [])
             if not candidates:
                 raise RuntimeError("No candidate responses returned by LLM.")
@@ -89,10 +104,14 @@ class NaturalLanguageQueryService:
 
     async def execute_query(self, user_query: str) -> Dict[str, Any]:
         """Translates natural language to SQL, securely executes on PostgreSQL, and synthesizes answers."""
+        start_time = time.perf_counter()
         # 1. Input Sanitization
         try:
             sanitized_query = self.sanitize_user_input(user_query)
         except ValueError as e:
+            NL_QUERY_BLOCKED_TOTAL.labels(reason="prompt_injection").inc()
+            NL_QUERY_REQUESTS_TOTAL.labels(outcome="blocked").inc()
+            NL_QUERY_DURATION.observe(time.perf_counter() - start_time)
             return {
                 "success": False,
                 "sql": None,
@@ -108,8 +127,22 @@ class NaturalLanguageQueryService:
                 system_instruction=POSTGRES_SCHEMA_PROMPT
             )
             validated_sql = self.validate_and_harden_sql(raw_sql)
+        except ValueError as e:
+            logger.error(f"SQL validation blocked query: {e}")
+            NL_QUERY_BLOCKED_TOTAL.labels(reason="forbidden_sql").inc()
+            NL_QUERY_REQUESTS_TOTAL.labels(outcome="blocked").inc()
+            NL_QUERY_DURATION.observe(time.perf_counter() - start_time)
+            return {
+                "success": False,
+                "sql": None,
+                "results": None,
+                "answer": f"Unable to generate a valid database query: {str(e)}",
+                "error": str(e)
+            }
         except Exception as e:
             logger.error(f"SQL generation/validation error: {e}")
+            NL_QUERY_REQUESTS_TOTAL.labels(outcome="error").inc()
+            NL_QUERY_DURATION.observe(time.perf_counter() - start_time)
             return {
                 "success": False,
                 "sql": None,
@@ -132,6 +165,8 @@ class NaturalLanguageQueryService:
                     results = [dict(r) for r in rows]
         except Exception as e:
             logger.error(f"Database execution failed for query '{validated_sql}': {e}")
+            NL_QUERY_REQUESTS_TOTAL.labels(outcome="error").inc()
+            NL_QUERY_DURATION.observe(time.perf_counter() - start_time)
             return {
                 "success": False,
                 "sql": validated_sql,
@@ -155,6 +190,8 @@ class NaturalLanguageQueryService:
         except Exception as e:
             answer = f"Found {len(results)} matching records."
 
+        NL_QUERY_REQUESTS_TOTAL.labels(outcome="success").inc()
+        NL_QUERY_DURATION.observe(time.perf_counter() - start_time)
         return {
             "success": True,
             "sql": validated_sql,

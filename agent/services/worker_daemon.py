@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import signal
+import time
 from typing import Dict, Any, Optional
 
 import redis.asyncio as aioredis
@@ -15,6 +16,16 @@ from helpers.extractor_helper import compute_confidence_scores
 from services.s3_service import s3_service
 from services.db_service import db_service
 from services.event_publisher import EventPublisher, event_publisher
+from utils.observability import (
+    HUMAN_REVIEW_ATTEMPTS,
+    WORKER_DLQ_TOTAL,
+    WORKER_TASK_DURATION,
+    WORKER_TASKS_PROCESSED_TOTAL,
+    extract_trace_context,
+    set_span_attributes,
+    setup_worker_telemetry,
+    start_span,
+)
 
 logger = logging.getLogger("agent_worker.daemon")
 
@@ -79,7 +90,8 @@ class TradeDocWorkerDaemon:
             logger.error("Failed to connect to Redis at %s: %s", self.redis_url, e)
             logger.info("Worker daemon will idle in polling mode until Redis is online.")
 
-        # Initialize checkpointer and run DB migrations ONCE at startup (eliminates ~2min per-task lag)
+        # Initialize telemetry, checkpointer and run DB migrations ONCE at startup (eliminates ~2min per-task lag)
+        setup_worker_telemetry()
         await checkpointer_manager.initialize()
 
         while self._running:
@@ -156,9 +168,39 @@ class TradeDocWorkerDaemon:
         run_id = event.get("run_id")
         event_type = event.get("event_type", "INITIAL_PROCESS")
         files = event.get("files", [])
+        parent_ctx = extract_trace_context(event.get("traceparent"))
+        task_start = time.perf_counter()
 
         config = {"configurable": {"thread_id": shipment_id}}
 
+        with start_span(
+            "worker.execute_pipeline",
+            {
+                "shipment_id": shipment_id,
+                "run_id": run_id,
+                "queue.event_type": event_type,
+                "queue.message_id": message_id,
+                "document.count": len(files),
+                "human_review_count": int(event.get("human_review_count", 0)),
+            },
+            context=parent_ctx,
+        ) as root_span:
+            try:
+                await self._run_pipeline_inner(message_id, event, shipment_id, run_id, event_type, files, config, root_span)
+            finally:
+                WORKER_TASK_DURATION.labels(event_type=event_type).observe(time.perf_counter() - task_start)
+
+    async def _run_pipeline_inner(
+        self,
+        message_id: str,
+        event: Dict[str, Any],
+        shipment_id: Optional[str],
+        run_id: Optional[int],
+        event_type: str,
+        files: list,
+        config: Dict[str, Any],
+        root_span: Any,
+    ) -> None:
         async with checkpointer_manager.get_checkpointer() as checkpointer:
             graph = create_pipeline(checkpointer=checkpointer)
 
@@ -172,7 +214,9 @@ class TradeDocWorkerDaemon:
                     message=f"Streaming {len(files)} trade document(s) from object storage...",
                     run_id=run_id
                 )
+                s3_start = time.perf_counter()
                 file_bytes_map = s3_service.download_shipment_files(files)
+                set_span_attributes(root_span, {"s3.download_ms": round((time.perf_counter() - s3_start) * 1000, 1)})
 
                 await db_service.update_run_status(shipment_id, "processing")
                 await self.publisher.publish(
@@ -203,6 +247,13 @@ class TradeDocWorkerDaemon:
 
                     logger.info("Pipeline completed successfully for shipment '%s'. Decision: '%s'",
                                 shipment_id, final_state.get("decision"))
+                    WORKER_TASKS_PROCESSED_TOTAL.labels(event_type=event_type, outcome="completed").inc()
+                    set_span_attributes(root_span, {
+                        "outcome": "completed",
+                        "validation.decision": final_state.get("decision"),
+                        "validation.status": final_state.get("status"),
+                        "extraction.avg_confidence": final_state.get("avg_confidence"),
+                    })
 
                     await db_service.update_run_outcomes(
                         shipment_id=shipment_id,
@@ -238,6 +289,13 @@ class TradeDocWorkerDaemon:
                     values = state_snapshot.values if state_snapshot else {}
 
                     pause_status = "pending_correction" if "human_correction" in next_nodes else "pending_review"
+                    WORKER_TASKS_PROCESSED_TOTAL.labels(event_type=event_type, outcome=pause_status).inc()
+                    set_span_attributes(root_span, {
+                        "outcome": pause_status,
+                        "hitl.paused_node": "human_correction" if "human_correction" in next_nodes else "human_approval",
+                        "validation.decision": values.get("decision"),
+                        "extraction.avg_confidence": values.get("avg_confidence"),
+                    })
                     if values:
                         await db_service.update_run_outcomes(
                             shipment_id=shipment_id,
@@ -397,6 +455,14 @@ class TradeDocWorkerDaemon:
 
                     final_decision = final_state.get("decision", "auto_approve")
                     final_status = final_state.get("status", "approved")
+                    WORKER_TASKS_PROCESSED_TOTAL.labels(event_type=event_type, outcome="completed").inc()
+                    HUMAN_REVIEW_ATTEMPTS.observe(human_review_count)
+                    set_span_attributes(root_span, {
+                        "outcome": "completed",
+                        "validation.decision": final_decision,
+                        "validation.status": final_status,
+                        "human_review_count": human_review_count,
+                    })
 
                     await db_service.update_run_outcomes(
                         shipment_id=shipment_id,
@@ -432,6 +498,13 @@ class TradeDocWorkerDaemon:
                         "Re-validation paused for HitL (attempt %d/%d) for '%s': %s",
                         human_review_count, max_human_reviews, shipment_id, interrupt_data
                     )
+                    WORKER_TASKS_PROCESSED_TOTAL.labels(event_type=event_type, outcome="pending_review").inc()
+                    HUMAN_REVIEW_ATTEMPTS.observe(human_review_count)
+                    set_span_attributes(root_span, {
+                        "outcome": "pending_review",
+                        "hitl.paused_node": "human_approval",
+                        "human_review_count": human_review_count,
+                    })
 
                     # Persist the new state before sleeping
                     state_snapshot = await graph.aget_state(review_config)
@@ -528,6 +601,8 @@ class TradeDocWorkerDaemon:
             event["status"] = "dlq_exhausted"
 
             await self._redis.xadd(self.dlq_stream_name, {"payload": json.dumps(event)})
+            WORKER_DLQ_TOTAL.inc()
+            WORKER_TASKS_PROCESSED_TOTAL.labels(event_type=event.get("event_type", "UNKNOWN"), outcome="dlq").inc()
             await db_service.update_run_status(shipment_id, "failed")
             await self._redis.xack(self.stream_name, self.group_name, message_id)
 

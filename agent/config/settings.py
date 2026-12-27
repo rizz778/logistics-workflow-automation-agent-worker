@@ -52,6 +52,12 @@ class Settings(BaseSettings):
     anthropic_model: str = "claude-sonnet-4-5"
     anthropic_api_key: Optional[str] = None
 
+    # Observability (OpenTelemetry / Arize Phoenix / Prometheus)
+    enable_metrics: bool = False
+    otel_tracing_enabled: bool = False
+    otel_service_name: str = "trade-doc-worker"
+    otel_exporter_otlp_endpoint: Optional[str] = None
+
     model_config = SettingsConfigDict(
         env_file=str(_ENV_FILE),
         env_file_encoding="utf-8",

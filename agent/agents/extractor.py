@@ -8,6 +8,12 @@ from helpers.extractor_helper import extract_single_file, compute_confidence_sco
 from helpers.common_helpers import get_gemini_client
 from services.llm_limiter import llm_limiter, LlmSlotContext
 from services.event_publisher import event_publisher
+from utils.observability import (
+    EXTRACTION_CONFIDENCE,
+    LLM_RETRIES_TOTAL,
+    set_span_attributes,
+    start_span,
+)
 
 logger = logging.getLogger("agent_worker.extractor")
 
@@ -43,55 +49,79 @@ async def extract_agent(state: PipelineState) -> PipelineState:
 
     extracted_data = dict(state.get("extracted_data", {}))
 
-    try:
-        client = get_gemini_client()
-
-        # 2. Extract each document under the Tier 2 distributed LLM concurrency limiter
-        async def _extract_file_task(name: str, b_data: bytes):
-            async with LlmSlotContext(llm_limiter):
-                return await asyncio.to_thread(
-                    extract_single_file,
-                    b_data,
-                    name,
-                    client,
-                    settings.gemini_model,
-                    retry_count,
-                    prev_low_fields
-                )
-
-        tasks = [
-            _extract_file_task(name, resolved_bytes[name])
-            for name in filenames
-            if name in resolved_bytes
-        ]
-
-        if tasks:
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            for res in results:
-                if isinstance(res, Exception):
-                    logger.error("Extractor task raised an unhandled exception: %s", res, exc_info=res)
-                    logs.append(f"Extractor Agent: Task error ({res})")
-                else:
-                    doc_name, doc_data, log_msg = res
-                    extracted_data[doc_name] = doc_data
-                    if "FAILED" in log_msg:
-                        logger.warning("Extractor Agent: %s", log_msg)
-                    logs.append(log_msg)
-
-    except Exception as e:
-        logger.error("Extractor Agent: Gemini client initialization error: %s", e, exc_info=True)
-        logs.append(f"Extractor Agent: Client initialization error ({str(e)})")
-
-    # 3. Compute extraction confidence metrics
-    avg_conf, low_fields = compute_confidence_scores(extracted_data)
-    threshold = settings.extraction_confidence_threshold
-
-    is_low_confidence = (avg_conf < threshold) or (len(low_fields) > 0 and avg_conf < 0.80)
-    can_retry = is_low_confidence and (retry_count < max_retries)
-    needs_human = is_low_confidence and (retry_count >= max_retries)
-
     shipment_id = state.get("shipment_id", "unknown")
     run_id = state.get("run_id")
+
+    with start_span(
+        "agent.extract",
+        {
+            "shipment_id": shipment_id,
+            "run_id": run_id,
+            "extraction.retry_count": retry_count,
+            "document.count": len(filenames),
+        },
+    ) as span:
+        usage_collector: Dict[str, Any] = {}
+        try:
+            client = get_gemini_client()
+
+            # 2. Extract each document under the Tier 2 distributed LLM concurrency limiter
+            async def _extract_file_task(name: str, b_data: bytes):
+                async with LlmSlotContext(llm_limiter):
+                    return await asyncio.to_thread(
+                        extract_single_file,
+                        b_data,
+                        name,
+                        client,
+                        settings.gemini_model,
+                        retry_count,
+                        prev_low_fields,
+                        usage_collector,
+                    )
+
+            tasks = [
+                _extract_file_task(name, resolved_bytes[name])
+                for name in filenames
+                if name in resolved_bytes
+            ]
+
+            if tasks:
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                for res in results:
+                    if isinstance(res, Exception):
+                        logger.error("Extractor task raised an unhandled exception: %s", res, exc_info=res)
+                        logs.append(f"Extractor Agent: Task error ({res})")
+                    else:
+                        doc_name, doc_data, log_msg = res
+                        extracted_data[doc_name] = doc_data
+                        if "FAILED" in log_msg:
+                            logger.warning("Extractor Agent: %s", log_msg)
+                        logs.append(log_msg)
+
+        except Exception as e:
+            logger.error("Extractor Agent: Gemini client initialization error: %s", e, exc_info=True)
+            logs.append(f"Extractor Agent: Client initialization error ({str(e)})")
+
+        # 3. Compute extraction confidence metrics
+        avg_conf, low_fields = compute_confidence_scores(extracted_data)
+        threshold = settings.extraction_confidence_threshold
+
+        is_low_confidence = (avg_conf < threshold) or (len(low_fields) > 0 and avg_conf < 0.80)
+        can_retry = is_low_confidence and (retry_count < max_retries)
+        needs_human = is_low_confidence and (retry_count >= max_retries)
+
+        EXTRACTION_CONFIDENCE.observe(avg_conf)
+        if can_retry:
+            LLM_RETRIES_TOTAL.labels(stage="extract").inc()
+
+        set_span_attributes(span, {
+            "extraction.avg_confidence": avg_conf,
+            "extraction.low_fields_count": len(low_fields),
+            "extraction.can_retry": can_retry,
+            "extraction.needs_human": needs_human,
+            "llm.input_tokens": usage_collector.get("input_tokens", 0),
+            "llm.output_tokens": usage_collector.get("output_tokens", 0),
+        })
 
     if can_retry:
         logs.append(

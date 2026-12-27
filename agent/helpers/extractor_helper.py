@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 from typing import Tuple, Dict, Any, List, Optional
 
 from google import genai
@@ -14,6 +15,12 @@ from tenacity import (
 
 from prompts.extractor_prompts import EXTRACTOR_SYSTEM_PROMPT
 from schemas.extractor_schemas import TradeDocumentExtraction
+from utils.observability import (
+    LLM_CALL_DURATION,
+    LLM_TOKENS_TOTAL,
+    set_span_attributes,
+    start_span,
+)
 
 logger = logging.getLogger("agent_worker.extractor_helper")
 
@@ -43,6 +50,7 @@ def _call_gemini(
     mime_type: str,
     prompt_text: str,
     temperature: float,
+    usage_out: Optional[Dict[str, int]] = None,
 ) -> str:
     """Makes the Gemini API call with automatic retry on transient errors."""
     response = client.models.generate_content(
@@ -57,6 +65,13 @@ def _call_gemini(
             temperature=temperature,
         ),
     )
+    usage = getattr(response, "usage_metadata", None)
+    if usage is not None:
+        in_tokens = int(getattr(usage, "prompt_token_count", 0) or 0)
+        out_tokens = int(getattr(usage, "candidates_token_count", 0) or 0)
+        if usage_out is not None:
+            usage_out["input_tokens"] = usage_out.get("input_tokens", 0) + in_tokens
+            usage_out["output_tokens"] = usage_out.get("output_tokens", 0) + out_tokens
     return response.text.strip()
 
 
@@ -67,8 +82,11 @@ def extract_single_file(
     model_name: str,
     retry_count: int = 0,
     focus_fields: Optional[List[str]] = None,
+    usage_collector: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, Dict[str, Any], str]:
     """Gemini Vision extraction with tenacity retry on 503/429 errors."""
+    call_start = time.perf_counter()
+    usage_out: Dict[str, int] = {"input_tokens": 0, "output_tokens": 0}
     try:
         mime_type = "application/pdf"
         lower = filename.lower()
@@ -88,7 +106,37 @@ def extract_single_file(
         temperature = 0.1 if retry_count == 0 else 0.2
         logger.info("Extractor: Sending '%s' to Gemini (attempt %d)...", filename, retry_count + 1)
 
-        content = _call_gemini(client, model_name, file_bytes, mime_type, prompt_text, temperature)
+        with start_span(
+            "llm.extract_document",
+            {
+                "llm.provider": "gemini",
+                "llm.model": model_name,
+                "document.filename": filename,
+                "document.mime_type": mime_type,
+                "document.size_bytes": len(file_bytes),
+                "extraction.retry_count": retry_count,
+            },
+        ) as span:
+            content = _call_gemini(
+                client, model_name, file_bytes, mime_type, prompt_text, temperature, usage_out=usage_out
+            )
+            duration = time.perf_counter() - call_start
+            LLM_CALL_DURATION.labels(provider="gemini", model=model_name, stage="extract").observe(duration)
+            if usage_out["input_tokens"]:
+                LLM_TOKENS_TOTAL.labels(provider="gemini", model=model_name, token_type="input").inc(usage_out["input_tokens"])
+            if usage_out["output_tokens"]:
+                LLM_TOKENS_TOTAL.labels(provider="gemini", model=model_name, token_type="output").inc(usage_out["output_tokens"])
+            set_span_attributes(span, {
+                "llm.latency_ms": round(duration * 1000, 1),
+                "llm.input_tokens": usage_out["input_tokens"],
+                "llm.output_tokens": usage_out["output_tokens"],
+            })
+            if usage_collector is not None:
+                usage_collector["input_tokens"] = usage_collector.get("input_tokens", 0) + usage_out["input_tokens"]
+                usage_collector["output_tokens"] = usage_collector.get("output_tokens", 0) + usage_out["output_tokens"]
+                usage_collector["latency_seconds"] = round(
+                    usage_collector.get("latency_seconds", 0.0) + duration, 3
+                )
 
         if content.startswith("```"):
             content = content.replace("```json", "", 1).replace("```", "").strip()
@@ -101,6 +149,8 @@ def extract_single_file(
         )
 
     except Exception as e:
+        duration = time.perf_counter() - call_start
+        LLM_CALL_DURATION.labels(provider="gemini", model=model_name, stage="extract_error").observe(duration)
         logger.error(
             "Extraction failed for '%s' (attempt %d): %s",
             filename, retry_count + 1, e, exc_info=True,

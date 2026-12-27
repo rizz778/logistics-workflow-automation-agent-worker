@@ -2,6 +2,7 @@ from graph.state import PipelineState
 from helpers.common_helpers import load_rules
 from helpers.validator_agent import validate_field, validate_cross_document_consistency
 from services.event_publisher import event_publisher
+from utils.observability import set_span_attributes, start_span
 
 async def validator_agent(state: PipelineState) -> PipelineState:
     """Deterministic, rule-based validator agent.
@@ -125,17 +126,28 @@ async def validator_agent(state: PipelineState) -> PipelineState:
     shipment_id = state.get("shipment_id", "unknown")
     run_id = state.get("run_id")
 
-    await event_publisher.publish(
-        shipment_id=shipment_id,
-        step="validate_complete",
-        status="routing",
-        message="Deterministic validation completed. Proceeding to router agent...",
-        run_id=run_id,
-        data={
-            "is_consistent": cross_doc_results.get("is_consistent", True),
-            "discrepancies": cross_doc_results.get("discrepancies", [])
-        }
-    )
+    with start_span(
+        "agent.validate",
+        {
+            "shipment_id": shipment_id,
+            "run_id": run_id,
+            "validation.is_multidoc": is_multidoc,
+            "validation.is_consistent": cross_doc_results.get("is_consistent", True),
+            "validation.discrepancy_count": len(cross_doc_results.get("discrepancies", [])),
+            "validation.human_overrides_applied": bool(human_edits),
+        },
+    ):
+        await event_publisher.publish(
+            shipment_id=shipment_id,
+            step="validate_complete",
+            status="routing",
+            message="Deterministic validation completed. Proceeding to router agent...",
+            run_id=run_id,
+            data={
+                "is_consistent": cross_doc_results.get("is_consistent", True),
+                "discrepancies": cross_doc_results.get("discrepancies", [])
+            }
+        )
 
     logs.append("Validator Agent: Validation completed.")
     return {

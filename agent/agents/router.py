@@ -1,11 +1,22 @@
 import asyncio
 import json
+import time
 from graph.state import PipelineState
 from config.llm import get_llm
+from config.settings import settings
 from schemas.router_schemas import RouterResponse
 from prompts.router_prompts import ROUTER_SYSTEM_PROMPT
 from helpers.router_agent import decide_lane
 from services.event_publisher import event_publisher
+from utils.observability import (
+    LLM_CALL_DURATION,
+    LLM_TOKENS_TOTAL,
+    PIPELINE_DECISIONS_TOTAL,
+    REVIEW_CAP_ESCALATIONS_TOTAL,
+    ROUTER_FALLBACK_TOTAL,
+    set_span_attributes,
+    start_span,
+)
 
 async def router_agent(state: PipelineState) -> PipelineState:
     """Decoupled Router Agent:
@@ -31,6 +42,7 @@ async def router_agent(state: PipelineState) -> PipelineState:
     if decision == "auto_approve":
         reasoning = "All trade documents comply with customer rules and cross-document consistency checks."
         logs.append("Router Agent: Auto-approval granted. No amendment draft needed.")
+        PIPELINE_DECISIONS_TOTAL.labels(decision=decision).inc()
 
         await event_publisher.publish(
             shipment_id=shipment_id,
@@ -92,6 +104,8 @@ async def router_agent(state: PipelineState) -> PipelineState:
             f"Router Agent: Human review attempts exhausted ({review_count}/{max_reviews}). "
             f"Overriding decision to 'amendment_request' with status 'amendment_required'."
         )
+        REVIEW_CAP_ESCALATIONS_TOTAL.inc()
+        PIPELINE_DECISIONS_TOTAL.labels(decision=decision).inc()
 
         await event_publisher.publish(
             shipment_id=shipment_id,
@@ -126,29 +140,60 @@ async def router_agent(state: PipelineState) -> PipelineState:
         reasoning = f"Policy violation detected: {rule_desc or 'Field values conflict with customer compliance rules.'}"
         amendment_draft = f"Dear Shipper,\n\nThe following items do not comply with shipping policy: {rule_desc or 'unauthorized values'}.\n\nThank you,\nTrade Compliance Team"
 
-    # Optional fast LLM enhancement (bounded by 2-second timeout to prevent API hangs)
-    try:
-        llm = get_llm()
-        prompt = f"""
-        Pre-selected decision: {decision}
-        Validation Results: {json.dumps(validation_results, indent=2)}
-        Cross-Doc Results: {json.dumps(cross_doc_results, indent=2)}
-        Write concise reasoning and amendment draft. Output JSON: {{"reasoning": "...", "amendment_draft": "..."}}
-        """
-        async def _call_llm():
-            res = await asyncio.to_thread(llm.invoke, [{"role": "user", "content": prompt}])
-            content = res.content.strip()
-            if content.startswith("```"):
-                content = content.replace("```json", "", 1).replace("```", "").strip()
-            return json.loads(content)
+    # Optional fast LLM enhancement (bounded by 2.5-second timeout to prevent API hangs)
+    with start_span(
+        "agent.route",
+        {
+            "shipment_id": shipment_id,
+            "run_id": run_id,
+            "routing.decision": decision,
+            "routing.human_review_count": review_count,
+            "routing.force_escalate": False,
+        },
+    ) as span:
+        llm_start = time.perf_counter()
+        try:
+            llm = get_llm()
+            prompt = f"""
+            Pre-selected decision: {decision}
+            Validation Results: {json.dumps(validation_results, indent=2)}
+            Cross-Doc Results: {json.dumps(cross_doc_results, indent=2)}
+            Write concise reasoning and amendment draft. Output JSON: {{"reasoning": "...", "amendment_draft": "..."}}
+            """
+            async def _call_llm():
+                res = await asyncio.to_thread(llm.invoke, [{"role": "user", "content": prompt}])
+                usage_meta = getattr(res, "usage_metadata", None) or {}
+                if isinstance(usage_meta, dict):
+                    in_tok = int(usage_meta.get("input_tokens") or 0)
+                    out_tok = int(usage_meta.get("output_tokens") or 0)
+                    if in_tok:
+                        LLM_TOKENS_TOTAL.labels(
+                            provider=settings.default_llm_provider, model=settings.gemini_model, token_type="input"
+                        ).inc(in_tok)
+                    if out_tok:
+                        LLM_TOKENS_TOTAL.labels(
+                            provider=settings.default_llm_provider, model=settings.gemini_model, token_type="output"
+                        ).inc(out_tok)
+                    set_span_attributes(span, {"llm.input_tokens": in_tok, "llm.output_tokens": out_tok})
+                content = res.content.strip()
+                if content.startswith("```"):
+                    content = content.replace("```json", "", 1).replace("```", "").strip()
+                return json.loads(content)
 
-        parsed_llm = await asyncio.wait_for(_call_llm(), timeout=2.5)
-        reasoning = parsed_llm.get("reasoning", reasoning)
-        amendment_draft = parsed_llm.get("amendment_draft", amendment_draft)
-        logs.append("Router Agent: LLM formulated enhanced reasoning.")
-    except Exception as e_llm:
-        logs.append(f"Router Agent: Using deterministic draft ({type(e_llm).__name__}).")
+            parsed_llm = await asyncio.wait_for(_call_llm(), timeout=2.5)
+            reasoning = parsed_llm.get("reasoning", reasoning)
+            amendment_draft = parsed_llm.get("amendment_draft", amendment_draft)
+            logs.append("Router Agent: LLM formulated enhanced reasoning.")
+            LLM_CALL_DURATION.labels(
+                provider=settings.default_llm_provider, model=settings.gemini_model, stage="route"
+            ).observe(time.perf_counter() - llm_start)
+        except Exception as e_llm:
+            err_name = type(e_llm).__name__
+            ROUTER_FALLBACK_TOTAL.labels(reason=err_name).inc()
+            set_span_attributes(span, {"routing.fallback_reason": err_name})
+            logs.append(f"Router Agent: Using deterministic draft ({err_name}).")
 
+    PIPELINE_DECISIONS_TOTAL.labels(decision=decision).inc()
     logs.append(f"Router Agent: Finished lane '{decision}'. Routing to separate Human Approval Node.")
 
     await event_publisher.publish(

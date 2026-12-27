@@ -2,6 +2,11 @@ import logging
 from typing import Dict, Any
 from langgraph.types import interrupt
 from graph.state import PipelineState
+from utils.observability import (
+    HUMAN_REVIEW_ATTEMPTS,
+    REVIEW_CAP_ESCALATIONS_TOTAL,
+    start_span,
+)
 
 logger = logging.getLogger("agent_worker.human_nodes")
 
@@ -66,11 +71,24 @@ def human_approval_node(state: PipelineState) -> PipelineState:
     if force_escalate or review_count >= max_reviews:
         final_decision = "amendment_request"
         final_status = "amendment_required"
+        REVIEW_CAP_ESCALATIONS_TOTAL.inc()
+        HUMAN_REVIEW_ATTEMPTS.observe(review_count)
 
         logs.append(
             f"Human Approval Node: Max reviews ({max_reviews}) exhausted after {review_count} attempt(s). "
             f"Auto-escalating to '{final_decision}' (status: '{final_status}') — no further human interrupts."
         )
+
+        with start_span(
+            "agent.human_approval.auto_escalate",
+            {
+                "shipment_id": shipment_id,
+                "human_review_count": review_count,
+                "max_human_reviews": max_reviews,
+                "decision": final_decision,
+            },
+        ):
+            pass
 
         return {
             **state,
