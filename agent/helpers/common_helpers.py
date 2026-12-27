@@ -15,20 +15,31 @@ def get_gemini_client() -> genai.Client:
     return Mistral(api_key=api_key)
 
 def load_rules() -> dict:
-    """Loads rules from config or falls back to defaults."""
-    if os.path.exists(settings.rules_path):
-        try:
-            with open(settings.rules_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                return data.get("rules", {})
-        except Exception as e:
-            print(f"Error loading rules.json: {e}")
-            
-    # Default fallback rules
+    """Loads rules from config/rules.json (checking agent-local and gateway app paths) or falls back to defaults."""
+    agent_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    candidate_paths = [
+        settings.rules_path,
+        os.path.join(agent_root, settings.rules_path),
+        os.path.join(agent_root, "..", "app", "config", "rules.json"),
+    ]
+    for path in candidate_paths:
+        if path and os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    return data.get("rules", {})
+            except Exception as e:
+                print(f"Error loading rules.json from {path}: {e}")
+
+    # Default fallback rules matching gateway/app/config/rules.json
     return {
         "consignee_name": {"type": "exact_match", "expected": "Nova Logistics Ltd"},
         "hs_code": {"type": "prefix_match", "expected_prefixes": ["8708"]},
-        "incoterms": {"type": "allow_list", "expected": ["FOB", "CIF"]}
+        "incoterms": {"type": "allow_list", "expected": ["FOB", "CIF"]},
+        "port_of_loading": {"type": "allow_list", "expected": ["Port of Shanghai, China", "Shanghai Port"]},
+        "port_of_discharge": {"type": "allow_list", "expected": ["Port of Singapore, Singapore", "Singapore Port"]},
+        "invoice_number": {"type": "pattern_match", "expected_pattern": r"^INV-\d{4}-\d{4}$"},
+        "gross_weight": {"type": "numeric_limit", "expected_max": 2000.0},
     }
 
 def get_db_connection():
