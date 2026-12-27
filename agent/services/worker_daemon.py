@@ -244,6 +244,9 @@ class TradeDocWorkerDaemon:
 
                 try:
                     final_state = await graph.ainvoke(initial_state, config=config)
+                    _snap = await graph.aget_state(config)
+                    if (isinstance(final_state, dict) and final_state.get("__interrupt__")) or (_snap and _snap.next):
+                        raise GraphInterrupt(final_state.get("__interrupt__") if isinstance(final_state, dict) else ())
 
                     logger.info("Pipeline completed successfully for shipment '%s'. Decision: '%s'",
                                 shipment_id, final_state.get("decision"))
@@ -447,6 +450,9 @@ class TradeDocWorkerDaemon:
 
                 try:
                     final_state = await graph.ainvoke(rerun_state, config=review_config)
+                    _snap = await graph.aget_state(review_config)
+                    if (isinstance(final_state, dict) and final_state.get("__interrupt__")) or (_snap and _snap.next):
+                        raise GraphInterrupt(final_state.get("__interrupt__") if isinstance(final_state, dict) else ())
 
                     logger.info(
                         "Re-validation completed for shipment '%s'. Decision: '%s'",
