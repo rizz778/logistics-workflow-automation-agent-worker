@@ -31,8 +31,13 @@ FIELDS_TO_EXTRACT = [
 
 
 def _is_retryable(exc: BaseException) -> bool:
-    """Retry on 503 (overloaded) and 429 (rate limit) from Gemini."""
+    """Retry on transient 503 (overloaded) and per-minute 429 errors from Gemini.
+    Fails fast on exhausted daily quota errors so evals/workers don't stall.
+    """
     msg = str(exc).lower()
+    if any(daily in msg for daily in ("generaterequestsperday", "per day", "perday", "daily limit")):
+        logger.warning("Daily Gemini quota exhausted; skipping tenacity retries.")
+        return False
     return any(code in msg for code in ("503", "429", "unavailable", "resource_exhausted", "rate"))
 
 

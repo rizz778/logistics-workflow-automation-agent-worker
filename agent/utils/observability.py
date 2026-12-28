@@ -180,8 +180,18 @@ def setup_worker_telemetry() -> None:
 
         exporter_kwargs: Dict[str, Any] = {}
         if settings.otel_exporter_otlp_endpoint:
-            exporter_kwargs["endpoint"] = settings.otel_exporter_otlp_endpoint
-            exporter_kwargs["insecure"] = True
+            endpoint = settings.otel_exporter_otlp_endpoint.strip()
+            exporter_kwargs["endpoint"] = endpoint
+            exporter_kwargs["insecure"] = not endpoint.lower().startswith("https://")
+        if settings.otel_exporter_otlp_headers:
+            headers: Dict[str, str] = {}
+            for pair in settings.otel_exporter_otlp_headers.split(","):
+                if "=" in pair:
+                    k, v = pair.split("=", 1)
+                    if k.strip():
+                        headers[k.strip()] = v.strip()
+            if headers:
+                exporter_kwargs["headers"] = headers
 
         processor = BatchSpanProcessor(OTLPSpanExporter(**exporter_kwargs))
         provider.add_span_processor(processor)

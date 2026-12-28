@@ -49,6 +49,16 @@ services:
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL
-        value: gemini-3.5-flash
+        value: gemini-3.8-flash
       - key: MISTRAL_API_KEY
+        sync: false
+      - key: ENABLE_METRICS
+        value: "True"
+      - key: OTEL_TRACING_ENABLED
+        value: "True"
+      - key: OTEL_SERVICE_NAME
+        value: trade-doc-gateway
+      - key: OTEL_EXPORTER_OTLP_ENDPOINT
+        sync: false
+      - key: OTEL_EXPORTER_OTLP_HEADERS
         sync: false

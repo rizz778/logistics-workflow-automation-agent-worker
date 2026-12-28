@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     otel_tracing_enabled: bool = False
     otel_service_name: str = "trade-doc-gateway"
     otel_exporter_otlp_endpoint: Optional[str] = None
+    otel_exporter_otlp_headers: Optional[str] = None
 
     # Rate Limiting (Requests Per Minute)
     rate_limit_enabled: bool = False
